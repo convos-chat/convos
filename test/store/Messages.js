@@ -144,6 +144,15 @@ test('details', () => {
   });
 });
 
+test('details can be copied', async () => {
+  const messages = new Messages({connection_id: 'foo'});
+  messages.push([{from: 'superduper', message: 'a', type: 'notice', kicker: 'superwoman'}]);
+
+  const [{nodes}] = await Promise.all(messages.render(0)[0].embeds);
+  const lines = [...nodes[0].querySelectorAll('.json-item')].map(el => el.textContent);
+  expect(lines).toEqual(['from: superduper', 'kicker: superwoman', 'message: a', 'type: notice']);
+});
+
 test('guess video', () => {
   const messages = new Messages({connection_id: 'foo'});
   expect(messages._isProbablyConvosVideoLink('https://whatever/video/domain/name')).toBe(true);
