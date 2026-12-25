@@ -108,9 +108,23 @@ export default class Messages extends Reactive {
     return prev.ts && msg.ts.getDate() !== prev.ts.getDate() ? true : false;
   }
 
+  _detailsToHTML(details) {
+    const el = jsonhtmlify(details).lastChild;
+
+    // Real text instead of CSS "content", so it can be selected and copied
+    el.querySelectorAll('.json-key').forEach(keyEl => {
+      const separatorEl = document.createElement('span');
+      separatorEl.className = 'json-separator';
+      separatorEl.textContent = ': ';
+      keyEl.after(separatorEl);
+    });
+
+    return el;
+  }
+
   _embeds(msg) {
     const p = [];
-    if (this._msgDetails(msg)) p.push(Promise.resolve({className: 'le-details', details: true, nodes: [jsonhtmlify(msg.details).lastChild]}));
+    if (this._msgDetails(msg)) p.push(Promise.resolve({className: 'le-details', details: true, nodes: [this._detailsToHTML(msg.details)]}));
     if (!this.expandUrlToMedia || this.raw || msg.type === 'notice') return this._embedsPromises(p);
 
     (msg.message.match(/https?:\/\/(\S+)/g) || []).forEach(url => {

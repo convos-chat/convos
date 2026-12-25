@@ -13,8 +13,7 @@
   font-weight: bold;
 }
 
-.json-key:after {
-  content: ': ';
+.json-separator {
   background-color: var(--syntax-hl-keyword-bg);
   color: var(--syntax-hl-keyword);
 }
