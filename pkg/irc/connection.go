@@ -52,6 +52,23 @@ const convosURL = "https://convos.chat"
 // cmdError is the IRC ERROR command.
 const cmdError = "ERROR"
 
+// maxIRCLineBytes is the maximum length of a single IRC protocol line
+// including the trailing CRLF per RFC 1459 / RFC 2812.
+const maxIRCLineBytes = 512
+
+// maxIRCUserHostReserve reserves bytes for the "!user@host" portion of the
+// prefix an IRC server prepends when relaying messages to other users
+// (max username including leading '~' plus RFC 2812 max hostname of 63 bytes).
+const maxIRCUserHostReserve = 1 + 12 + 1 + 63
+
+// maxIRCPayloadLen returns the maximum safe byte length for the message text
+// of a PRIVMSG to target so the relayed line fits within maxIRCLineBytes:
+// ":<nick>!<user>@<host> PRIVMSG <target> :<message>\r\n"
+func maxIRCPayloadLen(nick, target string) int {
+	overhead := 1 + len(nick) + maxIRCUserHostReserve + 1 + len("PRIVMSG ") + len(target) + len(" :\r\n")
+	return max(maxIRCLineBytes-overhead, 1)
+}
+
 // isASCIIAlnum reports whether b is an ASCII letter or digit.
 func isASCIIAlnum(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
@@ -661,21 +678,47 @@ func (c *Connection) Send(target, message string, requestID any) error {
 		target, message = applyServiceAccountPrefix(profile.ServiceAccounts(), target, message)
 	}
 
+	return c.sendPrivmsg(target, message)
+}
+
+// sendPrivmsg splits message to fit within the IRC relayed line limit and the
+// connection profile's MaxMessageLength, sends each chunk, emits/persists what
+// was actually sent, and warns the user if MaxBulkMessageSize truncated output.
+func (c *Connection) sendPrivmsg(target, message string) error {
+	maxLen := maxIRCPayloadLen(c.Nick(), target)
 	var messages []string
+	var truncated bool
 	if profile := c.Profile(); profile != nil {
-		messages = profile.SplitMessage(message)
+		if profileMax := profile.MaxMessageLength(); profileMax > 0 && profileMax < maxLen {
+			maxLen = profileMax
+		}
+		messages, truncated = profile.SplitMessageWithLimit(message, maxLen)
 	} else {
-		// Fallback if no profile (shouldn't happen in normal operation)
-		messages = []string{message}
+		var fallback core.ConnectionProfile
+		messages, truncated = fallback.SplitMessageWithLimit(message, maxLen)
 	}
 
 	for _, msg := range messages {
 		if err := c.client.Privmsg(target, msg); err != nil {
 			return err
 		}
+		c.emitSentMessage(target, msg, core.MessageTypePrivate)
 	}
 
-	c.emitSentMessage(target, message, core.MessageTypePrivate)
+	if truncated {
+		convID := strings.ToLower(target)
+		warning := fmt.Sprintf("Message was truncated to %d lines (max bulk message size).", len(messages))
+		ts := time.Now().Unix()
+		event := &core.MessageEvent{
+			ConversationID: convID,
+			From:           c.URL().Host,
+			Message:        warning,
+			Type:           core.MessageTypeError,
+		}
+		event.TS = time.Unix(ts, 0).Format(time.RFC3339)
+		c.emitEvent(event)
+		c.persistMessage(convID, c.URL().Host, warning, core.MessageTypeError, false, ts, "", "", "")
+	}
 	return nil
 }
 

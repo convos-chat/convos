@@ -2,7 +2,9 @@ package core_test
 
 import (
 	"net/url"
+	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/convos-chat/convos/pkg/core"
 	"github.com/convos-chat/convos/pkg/test"
@@ -166,4 +168,58 @@ func TestConnectionProfileTooLongMessages(t *testing.T) {
 
 func parseURL(raw string) (*url.URL, error) {
 	return url.Parse(raw)
+}
+
+func TestConnectionProfileSplitMessageUTF8AndEdgeCases(t *testing.T) {
+	t.Parallel()
+	c := test.NewTestCore()
+
+	t.Run("does not split multi-byte UTF-8 runes", func(t *testing.T) {
+		t.Parallel()
+		p := core.NewConnectionProfile("irc://localhost", c)
+		p.SetMaxMessageLength(9)
+		p.SetMaxBulkMessageSize(10)
+
+		input := strings.Repeat("你", 6) // 18 bytes, 3 bytes per rune
+		got := p.SplitMessage(input)
+		if len(got) != 3 {
+			t.Fatalf("SplitMessage(%q) returned %d parts (%q), want 3", input, len(got), got)
+		}
+		for i, part := range got {
+			if !utf8.ValidString(part) {
+				t.Errorf("part %d (%q) is not valid UTF-8", i, part)
+			}
+			if len(part) > 9 {
+				t.Errorf("part %d len = %d, exceeds max 9", i, len(part))
+			}
+		}
+		if strings.Join(got, "") != input {
+			t.Errorf("rejoined = %q, want %q", strings.Join(got, ""), input)
+		}
+	})
+
+	t.Run("exact max length chunk does not emit empty line", func(t *testing.T) {
+		t.Parallel()
+		p := core.NewConnectionProfile("irc://localhost", c)
+		p.SetMaxMessageLength(10)
+		p.SetMaxBulkMessageSize(10)
+
+		input := "1234567890"
+		got := p.SplitMessage(input)
+		if len(got) != 1 || got[0] != input {
+			t.Errorf("SplitMessage(%q) = %q, want [%q]", input, got, input)
+		}
+	})
+
+	t.Run("zero max bulk size does not drop chunks", func(t *testing.T) {
+		t.Parallel()
+		p := core.NewConnectionProfile("irc://localhost", c)
+		p.SetMaxMessageLength(10)
+		p.SetMaxBulkMessageSize(0)
+
+		got := p.SplitMessage("a\nb\nc")
+		if len(got) != 3 {
+			t.Errorf("SplitMessage returned %d parts (%q), want 3", len(got), got)
+		}
+	})
 }

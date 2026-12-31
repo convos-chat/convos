@@ -1,12 +1,16 @@
 package irc
 
 import (
+	"bufio"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/convos-chat/convos/pkg/core"
 	"github.com/convos-chat/convos/pkg/test"
@@ -1252,6 +1256,268 @@ func TestNewConnectionNickInjection(t *testing.T) {
 		conn := NewConnection("irc://irc.libera.chat?nick=mynick", user)
 		if got := conn.NickFromURL(); got != "mynick" {
 			t.Errorf("NickFromURL() = %q, want %q", got, "mynick")
+		}
+	})
+}
+
+func startMockIRCServer(t *testing.T) (string, <-chan string) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	privmsgs := make(chan string, 32)
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		close(done)
+		_ = ln.Close()
+	})
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		go func() {
+			<-done
+			_ = conn.Close()
+		}()
+
+		scanner := bufio.NewScanner(conn)
+		nick := "testnick"
+		for scanner.Scan() {
+			line := scanner.Text()
+			switch {
+			case strings.HasPrefix(line, "CAP LS"):
+				fmt.Fprintf(conn, ":mock CAP * LS :\r\n")
+			case strings.HasPrefix(line, "CAP REQ "):
+				capName := strings.TrimSpace(strings.TrimPrefix(line, "CAP REQ "))
+				fmt.Fprintf(conn, ":mock CAP * NAK :%s\r\n", capName)
+			case strings.HasPrefix(line, "NICK "):
+				nick = strings.TrimSpace(strings.TrimPrefix(line, "NICK "))
+			case strings.HasPrefix(line, "CAP END"):
+				fmt.Fprintf(conn, ":mock 001 %s :Welcome\r\n:mock 422 %s :MOTD File is missing\r\n", nick, nick)
+			case strings.HasPrefix(line, "PRIVMSG "):
+				privmsgs <- line
+			case strings.HasPrefix(line, "QUIT"):
+				return
+			}
+		}
+	}()
+
+	return ln.Addr().String(), privmsgs
+}
+
+func connectMockIRC(t *testing.T, addr string) (*Connection, *core.Subscription) {
+	t.Helper()
+	const nick = "testnick"
+	c := core.New(
+		core.WithBackend(test.NewMemoryBackend()),
+		core.WithProfileDefaults(3, 512, []string{"nickserv"}),
+	)
+	user := core.NewUser(nick+"@example.com", c)
+	rawURL := fmt.Sprintf("irc://%s/?tls=0&nick=%s", addr, nick)
+	conn := NewConnection(rawURL, user)
+	sub := c.EventEmitter.SubscribeUser(user.ID())
+	t.Cleanup(func() {
+		sub.Close()
+		_ = conn.Disconnect()
+	})
+
+	if err := conn.Connect(); err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case ev := <-sub.Events:
+			if se, ok := ev.(*core.StateConnectionEvent); ok && se.State == core.StateConnected {
+				return conn, sub
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for mock IRC connection")
+		}
+	}
+}
+
+func readPrivmsgs(t *testing.T, ch <-chan string, wait time.Duration) []string {
+	t.Helper()
+	var lines []string
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	for {
+		select {
+		case line := <-ch:
+			lines = append(lines, line)
+			if !timer.Stop() {
+				<-timer.C
+			}
+			timer.Reset(wait)
+		case <-timer.C:
+			return lines
+		}
+	}
+}
+
+func drainMessageEvents(sub *core.Subscription, wait time.Duration) []*core.MessageEvent {
+	var events []*core.MessageEvent
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	for {
+		select {
+		case ev := <-sub.Events:
+			if me, ok := ev.(*core.MessageEvent); ok {
+				events = append(events, me)
+			}
+			if !timer.Stop() {
+				<-timer.C
+			}
+			timer.Reset(wait)
+		case <-timer.C:
+			return events
+		}
+	}
+}
+
+func TestSendLongMessageSplitsAndMatchesEmitted(t *testing.T) {
+	t.Parallel()
+
+	t.Run("splits 480-byte message under RFC 512 relayed limit", func(t *testing.T) {
+		t.Parallel()
+		addr, privmsgs := startMockIRCServer(t)
+		conn, sub := connectMockIRC(t, addr)
+		_ = drainMessageEvents(sub, 50*time.Millisecond)
+
+		// Build a 480-byte message (shorter than 512, but longer than a relayed
+		// IRC line allows once :nick!user@host PRIVMSG #channel :\r\n is added).
+		msg := strings.Repeat("word ", 96)
+		msg = strings.TrimSpace(msg)
+		if err := conn.Send("#channel", msg, nil); err != nil {
+			t.Fatalf("Send: %v", err)
+		}
+
+		wire := readPrivmsgs(t, privmsgs, 100*time.Millisecond)
+		if len(wire) < 2 {
+			t.Fatalf("expected message to be split into >=2 PRIVMSG lines, got %d: %q", len(wire), wire)
+		}
+		// Simulate worst-case relayed hostmask prefix (:nick!~11charuser@63charhost ).
+		worstPrefix := fmt.Sprintf(":%s!~%s@%s ", "testnick", strings.Repeat("u", 11), strings.Repeat("h", 63))
+		for i, line := range wire {
+			relayedLen := len(worstPrefix) + len(line) + 2 // + CRLF
+			if relayedLen > 512 {
+				t.Errorf("wire[%d] relayed length = %d, exceeds 512 bytes: %q", i, relayedLen, line)
+			}
+		}
+
+		events := drainMessageEvents(sub, 100*time.Millisecond)
+		var sent []string
+		for _, ev := range events {
+			if ev.Type == core.MessageTypePrivate {
+				sent = append(sent, ev.Message)
+			}
+		}
+		if len(sent) != len(wire) {
+			t.Fatalf("emitted %d private events, want %d matching wire PRIVMSGs", len(sent), len(wire))
+		}
+		for i := range wire {
+			_, payload, _ := strings.Cut(wire[i], " :")
+			if sent[i] != payload {
+				t.Errorf("emitted[%d] = %q, wire payload = %q", i, sent[i], payload)
+			}
+		}
+	})
+
+	t.Run("warns and emits only sent lines when bulk limit exceeded", func(t *testing.T) {
+		t.Parallel()
+		addr, privmsgs := startMockIRCServer(t)
+		conn, sub := connectMockIRC(t, addr)
+		_ = drainMessageEvents(sub, 50*time.Millisecond)
+
+		msg := strings.Repeat("abcdefghij ", 150) // ~1650 bytes -> >3 chunks
+		if err := conn.Send("#channel", msg, nil); err != nil {
+			t.Fatalf("Send: %v", err)
+		}
+
+		wire := readPrivmsgs(t, privmsgs, 100*time.Millisecond)
+		if len(wire) != 3 {
+			t.Fatalf("expected 3 PRIVMSG lines (bulk cap), got %d", len(wire))
+		}
+
+		events := drainMessageEvents(sub, 100*time.Millisecond)
+		var privCount, errCount int
+		for _, ev := range events {
+			switch ev.Type {
+			case core.MessageTypePrivate:
+				privCount++
+			case core.MessageTypeError:
+				errCount++
+				if ev.ConversationID != "#channel" {
+					t.Errorf("warning conversation_id = %q, want #channel", ev.ConversationID)
+				}
+			}
+		}
+		if privCount != 3 {
+			t.Errorf("emitted %d private events, want 3 matching sent wire lines", privCount)
+		}
+		if errCount == 0 {
+			t.Error("expected an error/warning MessageEvent when message is truncated")
+		}
+	})
+
+	t.Run("splits multi-byte UTF-8 message cleanly", func(t *testing.T) {
+		t.Parallel()
+		addr, privmsgs := startMockIRCServer(t)
+		conn, sub := connectMockIRC(t, addr)
+		_ = drainMessageEvents(sub, 50*time.Millisecond)
+
+		msg := strings.Repeat("中", 160) // 480 bytes in UTF-8, no spaces
+		if err := conn.Send("#channel", msg, nil); err != nil {
+			t.Fatalf("Send: %v", err)
+		}
+
+		wire := readPrivmsgs(t, privmsgs, 100*time.Millisecond)
+		if len(wire) < 2 {
+			t.Fatalf("expected >=2 PRIVMSG lines, got %d", len(wire))
+		}
+		for i, line := range wire {
+			_, payload, _ := strings.Cut(line, " :")
+			if !utf8.ValidString(payload) {
+				t.Errorf("wire[%d] payload is not valid UTF-8", i)
+			}
+		}
+		events := drainMessageEvents(sub, 100*time.Millisecond)
+		var rejoined strings.Builder
+		for _, ev := range events {
+			if ev.Type == core.MessageTypePrivate {
+				rejoined.WriteString(ev.Message)
+			}
+		}
+		if rejoined.String() != msg {
+			t.Errorf("rejoined emitted message len = %d, want %d", rejoined.Len(), len(msg))
+		}
+	})
+
+	t.Run("say and msg commands also split long messages", func(t *testing.T) {
+		t.Parallel()
+		addr, privmsgs := startMockIRCServer(t)
+		conn, sub := connectMockIRC(t, addr)
+		_ = drainMessageEvents(sub, 50*time.Millisecond)
+
+		msg := strings.TrimSpace(strings.Repeat("word ", 96))
+		if err := conn.Send("#channel", "/say "+msg, nil); err != nil {
+			t.Fatalf("Send /say: %v", err)
+		}
+		if got := len(readPrivmsgs(t, privmsgs, 100*time.Millisecond)); got < 2 {
+			t.Errorf("/say produced %d PRIVMSG lines, want >=2", got)
+		}
+
+		if err := conn.Send("#channel", "/msg alice "+msg, nil); err != nil {
+			t.Fatalf("Send /msg: %v", err)
+		}
+		if got := len(readPrivmsgs(t, privmsgs, 100*time.Millisecond)); got < 2 {
+			t.Errorf("/msg produced %d PRIVMSG lines, want >=2", got)
 		}
 	})
 }
