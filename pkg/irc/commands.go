@@ -213,11 +213,7 @@ func (c *Connection) handleCommand(target, raw string, requestID any) error {
 		if len(msgParts) < 2 {
 			return ErrUsageMsg
 		}
-		if err := c.client.Privmsg(msgParts[0], msgParts[1]); err != nil {
-			return err
-		}
-		c.emitSentMessage(msgParts[0], msgParts[1], core.MessageTypePrivate)
-		return nil
+		return c.sendPrivmsg(msgParts[0], msgParts[1])
 	case "NICK":
 		if args == "" {
 			return ErrUsageNick
@@ -275,11 +271,7 @@ func (c *Connection) handleCommand(target, raw string, requestID any) error {
 		if target == "" || args == "" {
 			return ErrUsageSay
 		}
-		if err := c.client.Privmsg(target, args); err != nil {
-			return err
-		}
-		c.emitSentMessage(target, args, core.MessageTypePrivate)
-		return nil
+		return c.sendPrivmsg(target, args)
 	case "ISON":
 		if args == "" {
 			return ErrUsageIson

@@ -4,6 +4,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 // ConnectionProfile represents default settings for a connection.
@@ -219,75 +220,108 @@ func (p *ConnectionProfile) Save() error {
 	return p.core.Backend.SaveConnectionProfile(p.ToData())
 }
 
+// splitAtRuneBoundary returns the largest byte index <= maxBytes in s that
+// lies on a UTF-8 rune boundary. If maxBytes is smaller than the first rune,
+// it returns the first rune's length to guarantee forward progress.
+func splitAtRuneBoundary(s string, maxBytes int) int {
+	if maxBytes <= 0 {
+		return 0
+	}
+	if maxBytes >= len(s) {
+		return len(s)
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	if n == 0 {
+		_, size := utf8.DecodeRuneInString(s)
+		return size
+	}
+	return n
+}
+
 // SplitMessage splits a long message into multiple lines or parts based on MaxMessageLength.
 // When MaxMessageLength is 0 the message is returned as-is.
 func (p *ConnectionProfile) SplitMessage(message string) []string {
-	if p.MaxMessageLength() <= 0 {
-		return []string{message}
+	messages, _ := p.SplitMessageWithLimit(message, p.MaxMessageLength())
+	return messages
+}
+
+// SplitMessageWithLimit splits a message into parts of at most maxLen bytes
+// (without splitting multi-byte UTF-8 runes) and enforces MaxBulkMessageSize
+// when positive. When maxLen <= 0 the message is returned as-is.
+// It reports whether content was dropped due to MaxBulkMessageSize.
+func (p *ConnectionProfile) SplitMessageWithLimit(message string, maxLen int) ([]string, bool) {
+	if maxLen <= 0 {
+		return []string{message}, false
 	}
 
+	maxBulk := p.MaxBulkMessageSize()
 	var messages []string
+	appendMsg := func(msg string) bool {
+		if maxBulk > 0 && len(messages) >= maxBulk {
+			return false
+		}
+		messages = append(messages, msg)
+		return true
+	}
 
 	for line := range strings.SplitSeq(message, "\n") {
 		line = strings.TrimRight(line, "\r")
 
-		if len(line) < p.MaxMessageLength() {
-			messages = append(messages, line)
-			if len(messages) >= p.MaxBulkMessageSize() {
-				return messages
+		if len(line) <= maxLen {
+			if !appendMsg(line) {
+				return messages, true
 			}
 			continue
 		}
 
-		// Split long lines into multiple lines at word boundaries
+		// Split long lines into multiple lines at word boundaries.
 		chunks := strings.FieldsFunc(line, func(r rune) bool {
 			return r == ' ' || r == '\t'
 		})
 
 		currentLine := ""
 		for _, chunk := range chunks {
-			if len(chunk) > p.MaxMessageLength() {
-				// Force break if chunk itself is too long
-				if currentLine != "" {
-					messages = append(messages, strings.TrimSpace(currentLine))
-					if len(messages) >= p.MaxBulkMessageSize() {
-						return messages
-					}
+			if len(chunk) > maxLen {
+				if currentLine != "" && !appendMsg(strings.TrimSpace(currentLine)) {
+					return messages, true
 				}
-				for len(chunk) > p.MaxMessageLength() {
-					messages = append(messages, chunk[:p.MaxMessageLength()-1])
-					if len(messages) >= p.MaxBulkMessageSize() {
-						return messages
+				currentLine = ""
+
+				limit := max(maxLen-1, 1)
+				for len(chunk) > maxLen {
+					cut := splitAtRuneBoundary(chunk, limit)
+					if !appendMsg(chunk[:cut]) {
+						return messages, true
 					}
-					chunk = chunk[p.MaxMessageLength()-1:]
+					chunk = chunk[cut:]
 				}
 				currentLine = chunk
 				continue
 			}
 
-			if len(currentLine)+len(chunk)+1 > p.MaxMessageLength() {
-				messages = append(messages, strings.TrimSpace(currentLine))
-				if len(messages) >= p.MaxBulkMessageSize() {
-					return messages
+			if currentLine != "" && len(currentLine)+len(chunk)+1 > maxLen {
+				if !appendMsg(strings.TrimSpace(currentLine)) {
+					return messages, true
 				}
 				currentLine = chunk
+				continue
+			}
+
+			if currentLine == "" {
+				currentLine = chunk
 			} else {
-				if currentLine == "" {
-					currentLine = chunk
-				} else {
-					currentLine += " " + chunk
-				}
+				currentLine += " " + chunk
 			}
 		}
-		if currentLine != "" {
-			messages = append(messages, strings.TrimSpace(currentLine))
-			if len(messages) >= p.MaxBulkMessageSize() {
-				return messages
-			}
+		if currentLine != "" && !appendMsg(strings.TrimSpace(currentLine)) {
+			return messages, true
 		}
 	}
 
-	return messages
+	return messages, false
 }
 
 // TooLongMessages returns true if the slice of messages violates bulk size or length limits.
